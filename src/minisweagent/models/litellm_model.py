@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -62,12 +63,29 @@ class LitellmModel:
             litellm.utils.register_model(json.loads(Path(self.config.litellm_model_registry).read_text()))
 
     def _query(self, messages: list[dict[str, str]], **kwargs):
+        params = self.config.model_kwargs | kwargs
+        # Reuse the gateway session id (the per-phase /sessions/<sid>/v1 base URL) as x-session-id.
+        # The mindforge gateway forwards it verbatim upstream; the vLLM router's consistent_hash
+        # policy keys on it → pins each agent session to one replica (even spread + prefix-cache hits).
+        base = os.environ.get("OPENAI_API_BASE") or os.environ.get("OPENAI_BASE_URL") or ""
+        m = re.search(r"/sessions/([^/]+)/v1", base)
+        if m:
+            params["extra_headers"] = {**(params.get("extra_headers") or {}), "x-session-id": m.group(1)}
         try:
+            if params.get("stream"):
+                # Stream the response, then reassemble into a normal (non-streamed) ModelResponse
+                # so everything downstream (tool_calls, cost, model_dump) is unchanged. Streaming
+                # avoids long-generation read timeouts on slow backends. include_usage keeps cost.
+                params.setdefault("stream_options", {"include_usage": True})
+                chunks = list(
+                    litellm.completion(model=self.config.model_name, messages=messages, tools=[BASH_TOOL], **params)
+                )
+                return litellm.stream_chunk_builder(chunks, messages=messages)
             return litellm.completion(
                 model=self.config.model_name,
                 messages=messages,
                 tools=[BASH_TOOL],
-                **(self.config.model_kwargs | kwargs),
+                **params,
             )
         except litellm.exceptions.AuthenticationError as e:
             e.message += " You can permanently set your API key with `mini-extra config set KEY VALUE`."

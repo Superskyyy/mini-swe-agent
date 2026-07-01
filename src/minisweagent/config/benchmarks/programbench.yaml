@@ -185,7 +185,7 @@ agent:
 environment:
   cwd: "/workspace"
   timeout: 180
-  container_timeout: "7h"
+  container_timeout: "168h"
   environment_class: "docker"
   executable: "docker"
   run_args:
